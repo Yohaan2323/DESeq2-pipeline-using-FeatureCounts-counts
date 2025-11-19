@@ -1,0 +1,209 @@
+#download bams first
+#for control : ENCFF200ZTN is replicate 1 and ENCFF253QHC is replicate 2. 
+#for treatment: ENCFF927RFW is replicate 1 and ENCFF699PLT is replicate 2
+
+#sort the bams
+# sort Control replicates
+samtools sort -o Control_rep1_sorted.bam ENCFF200ZTN.bam
+samtools sort -o Control_rep2_sorted.bam ENCFF253QHC.bam
+
+# sort Treated replicates
+samtools sort -o Treated_rep1_sorted.bam ENCFF927RFW.bam
+samtools sort -o Treated_rep2_sorted.bam ENCFF699PLT.bam
+
+#Index the sorted BAMs
+# Control
+samtools index Control_rep1_sorted.bam
+samtools index Control_rep2_sorted.bam
+
+# Treated
+samtools index Treated_rep1_sorted.bam
+samtools index Treated_rep2_sorted.bam
+
+#Download the GTF file
+Wget https://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_49/gencode.v49.basic.annotation.gtf.gz
+gunzip gencode.v49.basic.annotation.gtf.gz
+
+#activate featurecounts with conda
+conda create -n rnaseq_env
+conda activate rnaseq_env
+#Install FeatureCounts
+FeatureCounts is part of the Subread package, which is available via bioconda.
+Run:
+conda install -c bioconda subread
+#verify installation
+featureCounts -v
+#Activate environment
+conda activate rnaseq_env
+
+#Run featureCounts to get the counts, my data is single ended so the code Iooks like this:
+featureCounts -T 2 -a gencode.v49.basic.annotation.gtf \
+  -o gene_counts.txt \
+  Control_rep1_sorted.bam Control_rep2_sorted.bam \
+  Treatment_rep1_sorted.bam Treatment_rep2_sorted.bam
+head gene_counts.txt
+
+
+#move to R studio
+# Load required libraries
+library(DESeq2)
+library(biomaRt)
+library(EnhancedVolcano)
+
+#Read and prepare data
+# Read gene count data
+counts <- read.delim("gene_counts.txt", comment.char = "#")
+
+# Set gene IDs as row names
+rownames(counts) <- counts$Geneid
+# Keep only sample count columns (remove annotation columns)
+counts <- counts[, 7:ncol(counts)]
+
+# Define sample conditions (metadata)
+condition <- factor(c("Control", "Control", "Treatment", "Treatment"))
+coldata <- data.frame(condition)
+rownames(coldata) <- colnames(counts)
+
+#Create DESeq2 dataset
+dds <- DESeqDataSetFromMatrix(
+  countData = counts,
+  colData = coldata,
+  design = ~ condition
+)
+
+# Run DESeq2 differential expression analysis
+dds <- DESeq(dds)
+res <- results(dds)
+
+# Filter significant genes
+resSig <- res[!is.na(res$padj) & !is.na(res$log2FoldChange) &
+                res$padj < 0.05 & abs(res$log2FoldChange) >= 1, ]
+
+# Clean Ensembl IDs
+ensembl_ids_clean <- sub("\\..*$", "", rownames(resSig))
+rownames(resSig) <- ensembl_ids_clean
+
+#  Annotate genes using biomaRt
+ensembl <- useEnsembl(biomart = "genes", dataset = "hsapiens_gene_ensembl")
+
+gene_map <- getBM(
+  attributes = c('ensembl_gene_id', 'hgnc_symbol'),
+  filters = 'ensembl_gene_id',
+  values = rownames(resSig),
+  mart = ensembl
+)
+
+# Merge annotations with DE results
+resSig_df <- as.data.frame(resSig)
+resSig_df$ensembl_gene_id <- rownames(resSig_df)
+resSig_df <- merge(resSig_df, gene_map, by = "ensembl_gene_id", all.x = TRUE)
+
+# Reorder columns for clarity
+resSig_df <- resSig_df[, c("hgnc_symbol", "ensembl_gene_id",
+                           "baseMean", "log2FoldChange", "lfcSE",
+                           "stat", "pvalue", "padj")]
+
+# Export filtered results
+
+write.csv(resSig_df, "DEA_filtered_results_with_symbols.csv", row.names = FALSE)
+
+
+# Generate volcano plot
+png("control_vs_treatment_filtered.png", width = 3000, height = 2500, res = 300)
+EnhancedVolcano(
+  resSig_df,
+  lab = resSig_df$hgnc_symbol,
+  x = 'log2FoldChange',
+  y = 'padj',
+  title = 'Control vs Treatment (Filtered)',
+  pCutoff = 0.05,
+  FCcutoff = 1,
+  pointSize = 2.0,
+  labSize = 4.0
+)
+dev.off()
+
+
+
+#plot enriched pathways
+
+library(gprofiler2)
+library(dplyr)
+library(ggplot2)
+
+library(stringr)
+
+# Separate up- and down-regulated genes
+# -------------------------------
+up_genes <- resSig_df$hgnc_symbol[resSig_df$log2FoldChange > 1 &
+!is.na(resSig_df$hgnc_symbol)]
+down_genes <- resSig_df$hgnc_symbol[resSig_df$log2FoldChange < -1 &
+!is.na(resSig_df$hgnc_symbol)]
+
+
+#  Run g:Profiler enrichment (GO:BP only)
+# -------------------------------
+up_enrich <- gost(query = up_genes, organism = "hsapiens", sources =
+"GO:BP", significant = TRUE)
+down_enrich <- gost(query = down_genes, organism = "hsapiens", sources
+= "GO:BP", significant = TRUE)
+
+
+# Extract top 10 terms for plotting
+top_up <- up_enrich$result %>%
+  arrange(p_value) %>%
+  slice_head(n = 10) %>%
+  mutate(
+    term_name = str_wrap(term_name, width = 40),
+    minus_log10_p = -log10(p_value)
+  )
+
+top_down <- down_enrich$result %>%
+  arrange(p_value) %>%
+  slice_head(n = 10) %>%
+  mutate(
+    term_name = str_wrap(term_name, width = 40),
+    minus_log10_p = -log10(p_value)
+  )
+
+# Plot horizontal barplots
+plot_gprofiler <- function(df, title, file) {
+  p <- ggplot(df, aes(x = term_name, y = minus_log10_p, fill = minus_log10_p)) +
+    geom_bar(stat = "identity") +
+    coord_flip() +
+    labs(title = title, x = NULL, y = "-log10(FDR p-value)") +
+    theme_minimal(base_size = 12) +
+    theme(
+      legend.position = "none",
+      axis.text.y = element_text(size = 10),
+      plot.title = element_text(hjust = 0.5)
+    )
+  ggsave(file, p, width = 10, height = 6, dpi = 300)
+}
+
+# Plot up- and downregulated pathways
+plot_gprofiler(top_up, "Top 10 GO:BP - Upregulated Genes",
+"gprofiler_up_top10.png")
+plot_gprofiler(top_down, "Top 10 GO:BP - Downregulated Genes",
+"gprofiler_down_top10.png")
+
+# Upregulated pathways
+up_all <- up_enrich$result %>%
+  select(term_name, source, p_value, intersection_size, term_size,
+precision, recall)  # adjust columns if needed
+write.csv(up_all, "gprofiler_up_all_pathways.csv", row.names = FALSE)
+
+# Downregulated pathways
+down_all <- down_enrich$result %>%
+  select(term_name, source, p_value, intersection_size, term_size,
+precision, recall)
+write.csv(down_all, "gprofiler_down_all_pathways.csv", row.names = FALSE)
+
+
+
+
+
+
+
+
+
